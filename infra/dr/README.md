@@ -37,7 +37,7 @@ Restore the Canada database, verify the application login, and isolate the Ohio 
 
 1. Open **Actions  Petclinic DR Activate  Run workflow** on `main`.
 2. Set **desired_capacity** to the number of Canada instances to start. Use `1` for the drill. Optionally enter a tested Canada AMI ID. The input overrides the capacity in the variable file. Clear **apply** to preview the changes.
-3. Review the plan and approve the `petclinic-dr-apply` environment when prompted. The workflow applies the saved plan, starts instances from the updated launch template, and waits for healthy Canada targets.
+3. Review the plan and approve the `petclinic-dr-apply` environment when prompted. The workflow applies the saved plan, starts instances from the updated launch template, and waits for healthy Canada targets. Once Canada is active, a run can adjust the instance count if the plan changes only the ASG desired capacity. Changes to the launch template or application configuration require a standby ASG.
 4. Test the public hostname. With failover aliases configured, Route 53 answers with Canada when Ohio is unhealthy and Canada passes its checks.
 
 The plan role needs `rds:DescribeDBInstances` to verify the restored database and `secretsmanager:DescribeSecret` on the Canada application secret. The apply role checks target health after activation.
