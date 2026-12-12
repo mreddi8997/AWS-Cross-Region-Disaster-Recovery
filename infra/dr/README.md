@@ -1,5 +1,7 @@
 # Petclinic Canada Central recovery
 
+See the [DR runbook](../../docs/dr-runbook.md) for the recovery commands, failover verification, and controlled failback.
+
 The standby stack has a dedicated Canada VPC, public ALB and target group, launch template, and Auto Scaling group with minimum and desired capacity at zero. The VPC has public, private application, and isolated database subnets in two Availability Zones. It has one NAT gateway per AZ for the application's HTTPS dependencies, including Systems Manager, Secrets Manager, and the RDS CA bundle. The ALB and NAT gateways incur standby charges.
 
 The Canada state, deployment runner, images, recovery points, and credentials must be accessible during an Ohio outage. The Ohio application and its DNS are managed by the primary stack.
@@ -55,7 +57,7 @@ The plan role needs `rds:DescribeDBInstances` to verify the restored database an
    ~~~
 
 5. **Verify the recovery application.** Check that the expected number of Canada targets is healthy. Test `/vets.html` on the Canada ALB and confirm a representative read/write request using the application role. Verify the recovery application points to Canada before enabling any background writers.
-6. **Switch the existing application DNS record.** Update the alias through the workflow or Terraform state that owns it, with the Canada ALB DNS name and canonical zone ID from `dr_alb`. Verify DNS and an end-to-end application request through the public hostname. Record when the service recovered. Keep the old writers fenced until a planned failback reconciles any writes made in Canada.
+6. **Verify the failover records and the public application.** In the lab, Route 53 returns Canada when the Ohio alias is unhealthy and the Canada alias passes its checks. Compare the public DNS answer to the Canada ALB, then verify an application request through the public hostname. Keep the old writers fenced until a planned failback reconciles the Canada writes.
 
 ## Recovery objectives
 
