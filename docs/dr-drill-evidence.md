@@ -1,6 +1,6 @@
 # Petclinic DR drill evidence
 
-The drill used a restored PostgreSQL snapshot and a Canada Central EC2 Auto Scaling group. The public hostname was `petclinic.simplylearn.store`.
+The completed drill used a restored PostgreSQL snapshot and a Canada Central EC2 Auto Scaling group. The public hostname was `petclinic.simplylearn.store`. The replica-based architecture and checklist below describe the next drill.
 
 ## Workflow and live checks
 
@@ -31,3 +31,16 @@ During the drill Canada briefly went to zero capacity. While both regions were u
 The captures establish the DNS and application result. The drill record contains no measured end-to-end RTO or RPO.
 
 [Reproduce the checks](dr-runbook.md#4-trigger-and-verify-the-failover-drill)
+
+## Screenshots for the read-replica drill
+
+| Capture | What it proves |
+| --- | --- |
+| **RDS Databases in Canada before the drill** | The instance has the Replica role and shows the Ohio PostgreSQL source. Pair this with a CloudWatch `ReplicaLag` chart covering the cutover window. |
+| **RDS promotion event and SQL result** | The same Canada DB is available after promotion, the source is empty, and `pg_is_in_recovery()` returns false. Include a successful application-role write test on a disposable lab record. |
+| **GitHub activation run and target health** | The plan and approved apply used the promoted DB. The Canada ASG launched the desired capacity, and the ALB shows healthy targets. |
+| **Route 53 DNS test and public app response** | The public hostname's answer matches the Canada ALB after Ohio scales to zero, and `/vets.html` succeeds. Capture both checks close together. |
+| **CloudWatch alarm transition** | The alarm detected Ohio unhealthy and Canada healthy during the drill. The DNS and HTTP checks above establish the traffic result. |
+| **Optional ARC approval** | If the ARC design is deployed, a plan paused for approval and the controls show the approved region On after the switch. |
+
+For a portfolio, lead with **replica and promotion**, **healthy Canada targets**, and **DNS plus public HTTP**. Capture timestamps for a measured RTO and RPO assessment, and crop account details and credential fields before publishing.
