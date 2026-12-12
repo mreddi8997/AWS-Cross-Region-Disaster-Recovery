@@ -1,229 +1,65 @@
-# Petclinic AWS Delivery Pipeline
+# Petclinic on AWS | Cross-Region Disaster Recovery
 
-I built this project to demonstrate how a team can provision AWS infrastructure and release a Spring Boot application through separate CI/CD pipelines. I used the open-source Spring Petclinic application as the workload and focused on infrastructure, release automation, and troubleshooting. [Spring Petclinic upstream project](https://github.com/spring-projects/spring-petclinic)
+I built and tested a **pilot-light disaster recovery setup** for Spring Petclinic. Ohio serves the application normally. Canada Central keeps the network, load balancer, and Auto Scaling configuration ready. During recovery, I restored PostgreSQL from a copied snapshot, started Petclinic from a Canada AMI, and verified that Route 53 moved the public hostname to Canada.
+
+**The drill succeeded.** Ohio's Auto Scaling group reached zero instances. Route 53 returned the Canada ALB addresses, the Canada target passed its health checks, and the public `/vets.html` page returned **HTTP 200**.
+
+[Read the DR runbook](docs/dr-runbook.md) � [See the drill evidence](docs/dr-drill-evidence.md) � [See the original delivery project](DELIVERY.md)
 
 ## Architecture
 
-[![Petclinic AWS architecture with Route 53, ALB, EC2 Auto Scaling, RDS PostgreSQL, Secrets Manager, KMS, S3, and CloudWatch across two Availability Zones](docs/petclinic-aws-architecture.svg)](docs/petclinic-aws-architecture.svg)
+```mermaid
+flowchart TB
+  DNS["Route 53 public failover aliases"]
+  subgraph Ohio["Ohio � us-east-2"]
+    OALB["Application Load Balancer"] --> OASG["EC2 Auto Scaling"]
+    OASG --> ODB["RDS PostgreSQL"]
+  end
+  subgraph Canada["Canada Central � ca-central-1"]
+    CALB["Application Load Balancer"] --> CASG["EC2 Auto Scaling"]
+    CASG --> CDB["Restored RDS PostgreSQL"]
+  end
+  DNS -->|Primary| OALB
+  DNS -->|Secondary| CALB
+```
 
-The browser resolves the application hostname through an Amazon Route 53 alias and connects to the public ALB. The ALB forwards requests to Petclinic on EC2 in private application subnets. Petclinic retrieves database credentials from AWS Secrets Manager and connects to private RDS PostgreSQL. RDS storage is encrypted with AWS KMS, and Amazon CloudWatch collects database metrics. Terraform defines alarms for Auto Scaling CPU and ALB target 5xx errors. [Custom domain and TLS setup](infra/README.md#use-a-custom-domain)
-
-The diagram shows the high-availability layout across `us-east-2a` and `us-east-2b`. The dashed component boxes show the extra EC2 target and RDS standby for that configuration. The live dev environment currently has one EC2 target and Single-AZ RDS. [AWS Architecture Icons](https://aws.amazon.com/architecture/icons/)
-
-| Pipeline | What it does |
+| Component | What I configured |
 | --- | --- |
-| **Infrastructure** | The Petclinic GitHub Actions workflow calls a shared Terraform workflow using `workflow_call`. It generates a plan and applies the approved plan through a separate GitHub environment. |
-| **Application** | Jenkins runs on `jenkins-agent-01`, builds and tests the Maven JAR, archives it, and uses the same artifact for deployment. EC2 instances can fetch the release from S3 at startup. |
+| **Standby infrastructure** | Separate Terraform root and S3 state for Canada. The DR VPC spans two Availability Zones with public, private application, and isolated DB subnets. In standby the DR Auto Scaling group has desired capacity zero. |
+| **Application and data recovery** | Canada AMI selection in Terraform, a PostgreSQL snapshot restore in the DR subnets, and a replica of the application secret. The launch template supplies the restored DB endpoint and Canada secret ARN at boot. |
+| **Deployment** | GitHub Actions workflows for standby and activation. Plan and apply use separate AWS roles through GitHub OIDC. The jobs share the Canada state and verify the checksum of the saved plan before applying it. |
+| **DNS** | Two Route 53 failover A aliases for `petclinic.simplylearn.store`. Each uses a regional application health check and evaluates its ALB target health. |
+| **Alarm** | `Petclinic-DR-Failover-Condition` in CloudWatch `us-east-1`. It alarms when Ohio is unhealthy and Canada is healthy in two of three one-minute evaluations. Route 53 makes the DNS decision. |
 
-## What I implemented
+[Canada Terraform root](infra/dr/) � [AWS ALB alias health behavior](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resource-record-sets-values-failover-alias.html)
 
-- I reused shared Terraform modules for the VPC and RDS and wired them to the project's ALB, EC2 Auto Scaling, IAM, security groups, CloudWatch, and Secrets Manager resources. I configured an encrypted S3 backend with state locking. [Terraform configuration](infra/main.tf)
-- I connected the Petclinic caller to a reusable Terraform workflow in the Enterprise Mobility repository and pinned the workflow to a commit SHA. I set up separate AWS roles for plan and apply through GitHub OIDC and kept the apply step behind environment approval. [Caller workflow](.github/workflows/terraform-petclinic.yml) · [Shared Terraform workflow](https://github.com/mreddi8997/Enterprise-Mobility-Request-Portal/blob/b99b1dcf37c0614530baed7201bae88ffb4484a8/.github/workflows/terraform-dev-deploy.yml)
-- I saved the Terraform plan and its review JSON to private S3 storage. The apply job verifies the plan checksum before applying the saved plan. [Infrastructure runbook](infra/README.md)
-- I configured the Jenkins pipeline to build and test Petclinic on a self-hosted agent, archive the JAR, and use a versioned S3 artifact in the deployment stage. The rolling stage passes the artifact's S3 key and SHA-256 checksum to an Instance Refresh on the existing Auto Scaling group. The release uses ALB health checks and a CloudWatch 5xx alarm for rollback. [Jenkinsfile](Jenkinsfile)
-- I configured the application startup to retrieve its PostgreSQL credentials from Secrets Manager. I added an AWS CLI bootstrap step so replacement EC2 instances have the dependency the service needs at startup. [Instance bootstrap](infra/modules/ASG/petclinic-bootstrap.sh)
+## Recovery workflow
 
-## Troubleshooting
+1. **Prepare Canada.** Verify the copied AMI, available database recovery point, and replica application secret.
+2. **Restore and activate.** Restore the database and validate the app login. Apply the DR Terraform plan using the restored DB identifier, Canada secret ARN, and recovery ASG capacity.
+3. **Verify failover.** Check the Canada ALB target and application locally to that region. In the drill, scale Ohio's application ASG to zero and compare Route 53's answer to the Canada ALB. Test the public endpoint.
+4. **Control the return to Ohio.** Once Canada accepts writes, treat failback as a data migration. Hold public DNS on Canada during validation and approve the Ohio cutover after the final sync and application tests.
 
-### 1. GitHub Actions could not resolve the reusable workflow
+The successful standby deployment ran through GitHub Actions. I applied the Canada activation with Terraform CLI and verified the live DNS and HTTP result. See the [runbook's activation paths](docs/dr-runbook.md#3-activate-the-canada-application).
 
-GitHub rejected the Petclinic workflow before Terraform could start. I traced the error to the commit SHA in the caller's `uses` reference. I checked the target repository, the workflow file path, and whether that file existed at the pinned commit. The pin pointed to the wrong commit.
+## Drill evidence
 
-I updated the reference to the commit that contained the shared `terraform-dev-deploy.yml` workflow, then reran the caller and verified that the Terraform plan job started. Keeping the workflow pinned gives me a specific revision to check and review when the shared pipeline changes. [Pinned workflow reference](.github/workflows/terraform-petclinic.yml)
+### Standby deployment
 
-### 2. Petclinic failed to start on EC2
+![Successful GitHub Actions run for the Canada standby plan and apply](docs/images/standby-workflow.jpg)
 
-I connected to the instance through AWS Systems Manager and checked `systemctl status petclinic.service` and the service journal with `journalctl -u petclinic.service`. The failure was in the systemd pre-start step that retrieves the database credentials. I checked `aws --version` and found the required AWS CLI was missing.
+[GitHub Actions run 48990261893](https://github.com/mreddi8997/aws-delivery-platform/actions/runs/48990261893)
 
-I installed AWS CLI v2, restarted `petclinic.service`, and verified the application responded on port 8080 and the ALB target became healthy. I then added AWS CLI installation to the instance bootstrap to capture the fix for future launches. [Instance bootstrap](infra/modules/ASG/petclinic-bootstrap.sh)
+### Live failover and alarm
 
-## Validation status
+![Drill evidence showing that Route 53 answered with Canada, Ohio had zero instances, and the public app returned HTTP 200](docs/images/failover-verification.jpg)
 
-I verified the application on the AWS development environment with a healthy ALB target. I tested the rolling artifact handoff, the alarm preflight, and rollback handling locally and validated the Terraform configuration. [Rolling deployment PR](https://github.com/mreddi8997/Application-enterprise/pull/7)
+![CloudWatch alarm evidence showing the Ohio unhealthy and Canada healthy condition](docs/images/failover-alarm.jpg)
 
-<details>
-<summary>Upstream Spring Petclinic setup and license</summary>
+The two AWS visuals are captures of rendered evidence from live AWS CLI results. The [drill evidence notes](docs/dr-drill-evidence.md) identify the checks and recorded results.
 
-# Spring PetClinic Sample Application [![Build Status](https://github.com/spring-projects/spring-petclinic/actions/workflows/maven-build.yml/badge.svg)](https://github.com/spring-projects/spring-petclinic/actions/workflows/maven-build.yml)[![Build Status](https://github.com/spring-projects/spring-petclinic/actions/workflows/gradle-build.yml/badge.svg)](https://github.com/spring-projects/spring-petclinic/actions/workflows/gradle-build.yml)
+## Recovery scope
 
-[![Open in Gitpod](https://gitpod.io/button/open-in-gitpod.svg)](https://gitpod.io/#https://github.com/spring-projects/spring-petclinic) [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://github.com/codespaces/new?hide_repo_select=true&ref=main&repo=7517918)
+This lab uses **snapshot-based recovery**. Data recovery depends on the newest usable Canada snapshot. RDS restore, EC2 startup, health checks, and DNS cutover all contribute to recovery time. The drill demonstrates a successful traffic shift and application response. The measured data-loss window and end-to-end recovery time are separate exercise outcomes.
 
-## Understanding the Spring Petclinic application with a few diagrams
-
-See the presentation here:  
-[Spring Petclinic Sample Application (legacy slides)](https://speakerdeck.com/michaelisvy/spring-petclinic-sample-application?slide=20)
-
-> **Note:** These slides refer to a legacy, pre–Spring Boot version of Petclinic and may not reflect the current Spring Boot–based implementation.  
-> For up-to-date information, please refer to this repository and its documentation.
-
-
-## Run Petclinic locally
-
-Spring Petclinic is a [Spring Boot](https://spring.io/guides/gs/spring-boot) application built using [Maven](https://spring.io/guides/gs/maven/) or [Gradle](https://spring.io/guides/gs/gradle/).
-Java 17 or later is required for the build, and the application can run with Java 17 or newer.
-
-You first need to clone the project locally:
-
-```bash
-git clone https://github.com/spring-projects/spring-petclinic.git
-cd spring-petclinic
-```
-If you are using Maven, you can start the application on the command-line as follows:
-
-```bash
-./mvnw spring-boot:run
-```
-With Gradle, the command is as follow:
-
-```bash
-./gradlew bootRun
-```
-
-You can then access the Petclinic at <http://localhost:8080/>.
-
-<img width="1042" alt="petclinic-screenshot" src="https://cloud.githubusercontent.com/assets/838318/19727082/2aee6d6c-9b8e-11e6-81fe-e889a5ddfded.png">
-
-You can, of course, run Petclinic in your favorite IDE.
-See below for more details.
-
-## Building a Container
-
-There is no `Dockerfile` in this project. You can build a container image (if you have a docker daemon) using the Spring Boot build plugin:
-
-```bash
-./mvnw spring-boot:build-image
-```
-
-## Running the Container Image
-
-```bash
-docker images | grep petclinic
-docker run -p 8080:8080 docker.io/library/spring-petclinic:latest
-```
-
-## In case you find a bug/suggested improvement for Spring Petclinic
-
-Our issue tracker is available [here](https://github.com/spring-projects/spring-petclinic/issues).
-
-## Database configuration
-
-In its default configuration, Petclinic uses an in-memory database (H2) which
-gets populated at startup with data. The h2 console is exposed at `http://localhost:8080/h2-console`,
-and it is possible to inspect the content of the database using the `jdbc:h2:mem:<uuid>` URL. The UUID is printed at startup to the console.
-
-A similar setup is provided for MySQL and PostgreSQL if a persistent database configuration is needed. Note that whenever the database type changes, the app needs to run with a different profile: `spring.profiles.active=mysql` for MySQL or `spring.profiles.active=postgres` for PostgreSQL. See the [Spring Boot documentation](https://docs.spring.io/spring-boot/how-to/properties-and-configuration.html#howto.properties-and-configuration.set-active-spring-profiles) for more detail on how to set the active profile.
-
-You can start MySQL or PostgreSQL locally with whatever installer works for your OS or use docker:
-
-```bash
-docker run -e MYSQL_USER=petclinic -e MYSQL_PASSWORD=petclinic -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=petclinic -p 3306:3306 mysql:9.7
-```
-
-or
-
-```bash
-docker run -e POSTGRES_USER=petclinic -e POSTGRES_PASSWORD=petclinic -e POSTGRES_DB=petclinic -p 5432:5432 postgres:18.4
-```
-
-Further documentation is provided for [MySQL](https://github.com/spring-projects/spring-petclinic/blob/main/src/main/resources/db/mysql/petclinic_db_setup_mysql.txt)
-and [PostgreSQL](https://github.com/spring-projects/spring-petclinic/blob/main/src/main/resources/db/postgres/petclinic_db_setup_postgres.txt).
-
-Instead of vanilla `docker` you can also use the provided `docker-compose.yml` file to start the database containers. Each one has a service named after the Spring profile:
-
-```bash
-docker compose up mysql
-```
-
-or
-
-```bash
-docker compose up postgres
-```
-
-## Test Applications
-
-At development time we recommend you use the test applications set up as `main()` methods in `PetClinicIntegrationTests` (using the default H2 database and also adding Spring Boot Devtools), `MySqlTestApplication` and `PostgresIntegrationTests`. These are set up so that you can run the apps in your IDE to get fast feedback and also run the same classes as integration tests against the respective database. The MySql integration tests use Testcontainers to start the database in a Docker container, and the Postgres tests use Docker Compose to do the same thing.
-
-## Compiling the CSS
-
-There is a `petclinic.css` in `src/main/resources/static/resources/css`. It was generated from the `petclinic.scss` source, combined with the [Bootstrap](https://getbootstrap.com/) library. If you make changes to the `scss`, or upgrade Bootstrap, you will need to re-compile the CSS resources using the Maven profile "css", i.e. `./mvnw package -P css`. There is no build profile for Gradle to compile the CSS.
-
-## Working with Petclinic in your IDE
-
-### Prerequisites
-
-The following items should be installed in your system:
-
-- Java 17 or newer (full JDK, not a JRE)
-- [Git command line tool](https://help.github.com/articles/set-up-git)
-- Your preferred IDE
-  - Eclipse with the m2e plugin. Note: when m2e is available, there is a m2 icon in `Help -> About` dialog. If m2e is
-  not there, follow the installation process [here](https://www.eclipse.org/m2e/)
-  - [Spring Tools Suite](https://spring.io/tools) (STS)
-  - [IntelliJ IDEA](https://www.jetbrains.com/idea/)
-  - [VS Code](https://code.visualstudio.com)
-
-### Steps
-
-1. On the command line run:
-
-    ```bash
-    git clone https://github.com/spring-projects/spring-petclinic.git
-    ```
-
-1. Inside Eclipse or STS:
-
-    Open the project via `File -> Import -> Maven -> Existing Maven project`, then select the root directory of the cloned repo.
-
-    Then either build on the command line `./mvnw generate-resources` or use the Eclipse launcher (right-click on project and `Run As -> Maven install`) to generate the CSS. Run the application's main method by right-clicking on it and choosing `Run As -> Java Application`.
-
-1. Inside IntelliJ IDEA:
-
-    In the main menu, choose `File -> Open` and select the Petclinic [pom.xml](pom.xml). Click on the `Open` button.
-
-    - CSS files are generated from the Maven build. You can build them on the command line `./mvnw generate-resources` or right-click on the `spring-petclinic` project then `Maven -> Generates sources and Update Folders`.
-
-    - A run configuration named `PetClinicApplication` should have been created for you if you're using a recent Ultimate version. Otherwise, run the application by right-clicking on the `PetClinicApplication` main class and choosing `Run 'PetClinicApplication'`.
-
-1. Navigate to the Petclinic
-
-    Visit [http://localhost:8080](http://localhost:8080) in your browser.
-
-## Looking for something in particular?
-
-|Spring Boot Configuration | Class or Java property files  |
-|--------------------------|---|
-|The Main Class | [PetClinicApplication](https://github.com/spring-projects/spring-petclinic/blob/main/src/main/java/org/springframework/samples/petclinic/PetClinicApplication.java) |
-|Properties Files | [application.properties](https://github.com/spring-projects/spring-petclinic/blob/main/src/main/resources) |
-|Caching | [CacheConfiguration](https://github.com/spring-projects/spring-petclinic/blob/main/src/main/java/org/springframework/samples/petclinic/system/CacheConfiguration.java) |
-
-## Interesting Spring Petclinic branches and forks
-
-The Spring Petclinic "main" branch in the [spring-projects](https://github.com/spring-projects/spring-petclinic)
-GitHub org is the "canonical" implementation based on Spring Boot and Thymeleaf. There are
-[quite a few forks](https://spring-petclinic.github.io/docs/forks.html) in the GitHub org
-[spring-petclinic](https://github.com/spring-petclinic). If you are interested in using a different technology stack to implement the Pet Clinic, please join the community there.
-
-## Interaction with other open-source projects
-
-One of the best parts about working on the Spring Petclinic application is that we have the opportunity to work in direct contact with many Open Source projects. We found bugs/suggested improvements on various topics such as Spring, Spring Data, Bean Validation and even Eclipse! In many cases, they've been fixed/implemented in just a few days.
-Here is a list of them:
-
-| Name | Issue |
-|------|-------|
-| Spring JDBC: simplify usage of NamedParameterJdbcTemplate | [SPR-10256](https://github.com/spring-projects/spring-framework/issues/14889) and [SPR-10257](https://github.com/spring-projects/spring-framework/issues/14890) |
-| Bean Validation / Hibernate Validator: simplify Maven dependencies and backward compatibility |[HV-790](https://hibernate.atlassian.net/browse/HV-790) and [HV-792](https://hibernate.atlassian.net/browse/HV-792) |
-| Spring Data: provide more flexibility when working with JPQL queries | [DATAJPA-292](https://github.com/spring-projects/spring-data-jpa/issues/704) |
-
-## Contributing
-
-The [issue tracker](https://github.com/spring-projects/spring-petclinic/issues) is the preferred channel for bug reports, feature requests and submitting pull requests.
-
-For pull requests, editor preferences are available in the [editor config](.editorconfig) for easy use in common text editors. Read more and download plugins at <https://editorconfig.org>. All commits must include a __Signed-off-by__ trailer at the end of each commit message to indicate that the contributor agrees to the Developer Certificate of Origin.
-For additional details, please refer to the blog post [Hello DCO, Goodbye CLA: Simplifying Contributions to Spring](https://spring.io/blog/2025/01/06/hello-dco-goodbye-cla-simplifying-contributions-to-spring).
-
-## License
-
-The Spring PetClinic sample application is released under version 2.0 of the [Apache License](https://www.apache.org/licenses/LICENSE-2.0).
-
-</details>
+The application is based on [Spring Petclinic](https://github.com/spring-projects/spring-petclinic). See [LICENSE.txt](LICENSE.txt) and the [original delivery project](DELIVERY.md) for application and release-pipeline details.
