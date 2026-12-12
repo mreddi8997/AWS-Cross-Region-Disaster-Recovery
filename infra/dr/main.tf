@@ -91,7 +91,7 @@ data "aws_db_instance" "restored" {
     postcondition {
       condition = (
         self.engine == "postgres" &&
-        self.db_instance_port == 5432 &&
+        self.port == 5432 &&
         !self.publicly_accessible &&
         self.db_subnet_group == aws_db_subnet_group.dr.name &&
         contains(self.vpc_security_groups, aws_security_group.database.id)

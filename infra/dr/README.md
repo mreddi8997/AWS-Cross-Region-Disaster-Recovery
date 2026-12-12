@@ -25,11 +25,22 @@ Review the plan for `petclinic-dr-asg` at desired capacity `0`. The empty target
 
 [Petclinic DR Standby](../../.github/workflows/terraform-petclinic-dr.yml) calls the [reusable standby workflow](../../.github/workflows/reusable-petclinic-dr-standby.yml). Both jobs run from `main` against `infra/dr` and the Canada Central backend. The plan sets desired capacity to `0`. The workflow checks the live ASG before planning and immediately before applying so it stops if DR is active or instances are still draining.
 
-1. Set the repository Actions variable `DR_TF_STATE_BUCKET` to the existing Canada Central bucket name. The backend uses `terraform-backend-mohit/dr/terraform.tfstate` and its `.tflock` companion key. The workflow saves plans under `pipeline-plans/petclinic-dr/` in the same private bucket.
+1. Set the repository Actions variable `DR_TF_STATE_BUCKET` to the existing Canada Central bucket name. The state key is defined in [backend.tf](backend.tf). The workflow saves plans under `pipeline-plans/petclinic-dr/` in the same private bucket.
 2. Create GitHub environments `petclinic-dr` and `petclinic-dr-apply`. Restrict them to `main` and configure required reviewers for `petclinic-dr-apply`. Set an `AWS_ROLE_ARN` variable in each environment for its IAM role.
 3. Trust GitHub's OIDC provider with audience `sts.amazonaws.com` and the exact repository-and-environment subject for each role. For this repository's immutable subject format, use `repo:mreddi8997@222082449/aws-delivery-platform@1444684641:environment:petclinic-dr` for plan and the same subject ending in `environment:petclinic-dr-apply` for apply. The plan role needs infrastructure reads, `s3:GetBucketLocation`, state reads and locking, and permission to write plans. The apply role needs infrastructure deployment permissions, state reads and writes and locking, and permission to read saved plans.
 4. Optionally set `TERRAFORM_TFVARS_JSON` in `petclinic-dr` to a JSON object with settings such as `dr_alb_certificate_arn`, `dr_application_secret_arn`, and `dr_ami_id`. Use AWS resource identifiers in this variable and store credential values in Secrets Manager. The optional `ami_id` workflow input takes precedence over `dr_ami_id` for that run.
-5. Run **Actions → Petclinic DR Standby → Run workflow**. Leave **apply** unchecked to inspect the plan, or enable it to apply the saved plan after review. The apply job verifies the plan checksum, then confirms the ASG is at zero and the ALB is available. Use the ALB DNS name and canonical hosted zone ID in the run summary when you configure the Route 53 A alias and health checks.
+5. Run **Actions  Petclinic DR Standby  Run workflow**. Leave **apply** unchecked to inspect the plan, or enable it to apply the saved plan after review. The apply job verifies the plan checksum, then confirms the ASG is at zero and the ALB is available. Use the ALB DNS name and canonical hosted zone ID in the run summary when you configure the Route 53 A alias and health checks.
+
+## Activate Canada from GitHub Actions
+
+Restore the Canada database, verify the application login, and isolate the Ohio writers before enabling the Canada application. Start with the Canada ASG at zero capacity and no instances. Set the restored database identifier and the Canada application secret ARN in [dr-activation.tfvars](dr-activation.tfvars).
+
+1. Open **Actions  Petclinic DR Activate  Run workflow** on `main`.
+2. Set **desired_capacity** to the number of Canada instances to start. Use `1` for the drill. Optionally enter a tested Canada AMI ID. The input overrides the capacity in the variable file. Clear **apply** to preview the changes.
+3. Review the plan and approve the `petclinic-dr-apply` environment when prompted. The workflow applies the saved plan, starts instances from the updated launch template, and waits for healthy Canada targets.
+4. Test the public hostname. With failover aliases configured, Route 53 answers with Canada when Ohio is unhealthy and Canada passes its checks.
+
+The plan role needs `rds:DescribeDBInstances` to verify the restored database and `secretsmanager:DescribeSecret` on the Canada application secret. The apply role checks target health after activation.
 
 ## Manual failover
 
@@ -39,7 +50,7 @@ Review the plan for `petclinic-dr-asg` at desired capacity `0`. The empty target
 4. **Scale the DR application before switching traffic.** Set `dr_db_instance_identifier` and `dr_desired_capacity` in the DR environment's persisted inputs. For a drill, choose `1`. Use a capacity validated against the production load for an enterprise activation. Keep the same inputs on subsequent applies until failback. Review the selected AMI, Canada DB endpoint, and ASG change in the plan.
 
    ~~~powershell
-   terraform -chdir=infra/dr plan -out=failover.tfplan
+   terraform -chdir=infra/dr plan -var-file=dr-activation.tfvars -out=failover.tfplan
    terraform -chdir=infra/dr apply failover.tfplan
    ~~~
 

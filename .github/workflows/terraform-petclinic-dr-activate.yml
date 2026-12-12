@@ -1,0 +1,33 @@
+name: Petclinic DR Activate
+
+on:
+  workflow_dispatch:
+    inputs:
+      desired_capacity:
+        description: Number of Canada app instances to start
+        type: number
+        default: 1
+        required: true
+      ami_id:
+        description: Optional tested Canada AMI ID
+        type: string
+      apply:
+        description: Apply the activation plan (clear to preview)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  activate:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/reusable-petclinic-dr-standby.yml
+    with:
+      activate: true
+      desired_capacity: ${{ inputs.desired_capacity }}
+      ami_id: ${{ inputs.ami_id }}
+      apply: ${{ inputs.apply }}
+      aws_account_id: "431445718171"

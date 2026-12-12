@@ -1,12 +1,20 @@
-name: Deploy Petclinic DR Standby
+name: Deploy Petclinic DR
 
 on:
   workflow_call:
     inputs:
       apply:
-        description: Apply the saved standby plan
+        description: Apply the saved DR plan
         type: boolean
         default: false
+      activate:
+        description: Deploy the restored database settings and start the Canada app
+        type: boolean
+        default: false
+      desired_capacity:
+        description: Number of Canada app instances for activation
+        type: number
+        default: 0
       ami_id:
         description: Optional tested Canada AMI ID to use for this run
         type: string
@@ -34,10 +42,12 @@ env:
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   AWS_PAGER: ""
+  DR_ACTIVATE: ${{ format('{0}', inputs.activate) }}
+  DR_DESIRED_CAPACITY: ${{ format('{0}', inputs.desired_capacity) }}
 
 jobs:
   plan:
-    name: Plan Canada standby
+    name: Plan Canada DR
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -87,36 +97,55 @@ jobs:
           terraform init -lockfile=readonly -backend-config="bucket=$DR_STATE_BUCKET"
           terraform validate -no-color
 
-      - name: Load standby inputs
+      - name: Load DR settings
         env:
           TERRAFORM_TFVARS_JSON: ${{ vars.TERRAFORM_TFVARS_JSON }}
-          DR_AMI_ID: ${{ inputs.ami_id }}
         run: |
           vars_json="$TERRAFORM_TFVARS_JSON"
           if [[ -z "$vars_json" ]]; then
             vars_json='{}'
           fi
-          if ! jq -e 'type == "object" and (.dr_db_instance_identifier == null) and ((.dr_desired_capacity // 0) == 0)' \
+          if ! jq -e 'type == "object"' <<< "$vars_json" >/dev/null; then
+            echo "::error::TERRAFORM_TFVARS_JSON must be a JSON object."
+            exit 1
+          fi
+          if [[ "$DR_ACTIVATE" == "false" ]] && ! jq -e \
+            '(.dr_db_instance_identifier == null) and ((.dr_desired_capacity // 0) == 0)' \
             <<< "$vars_json" >/dev/null; then
             echo "::error::Supply a Terraform JSON object with no restored database and zero standby capacity."
             exit 1
           fi
-          jq --arg ami "$DR_AMI_ID" \
-            'if $ami == "" then . else .dr_ami_id = $ami end' \
-            <<< "$vars_json" > github-actions.auto.tfvars.json
+          printf '%s\n' "$vars_json" > github-actions.auto.tfvars.json
 
-      - name: Check standby and generate saved plan
+      - name: Generate and verify the saved plan
         id: plan
+        env:
+          DR_AMI_ID: ${{ inputs.ami_id }}
         run: |
-          bash verify-standby.sh
+          if [[ "$DR_ACTIVATE" == "true" ]]; then
+            if [[ ! "$DR_DESIRED_CAPACITY" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Activation requires a positive whole number of app instances."
+              exit 1
+            fi
+            plan_args=(-var-file=dr-activation.tfvars "-var=dr_desired_capacity=$DR_DESIRED_CAPACITY")
+          else
+            bash verify-standby.sh
+            plan_args=(-var=dr_desired_capacity=0)
+          fi
+          if [[ -n "$DR_AMI_ID" ]]; then
+            plan_args+=("-var=dr_ami_id=$DR_AMI_ID")
+          fi
           result=0
           terraform plan -lock-timeout=5m -no-color -detailed-exitcode -out=tfplan \
-            -var=dr_desired_capacity=0 || result=$?
+            "${plan_args[@]}" || result=$?
           case "$result" in
             0) echo "has_changes=false" >> "$GITHUB_OUTPUT" ;;
             2) echo "has_changes=true" >> "$GITHUB_OUTPUT" ;;
             *) exit "$result" ;;
           esac
+          if [[ "$DR_ACTIVATE" == "true" ]]; then
+            bash verify-activation-plan.sh tfplan
+          fi
 
       - name: Save the reviewed plan to private S3
         id: save
@@ -133,16 +162,16 @@ jobs:
             printf 'plan_sha256=%s\n' "$plan_sha256"
           } >> "$GITHUB_OUTPUT"
           {
-            printf '### Canada Central DR standby plan\n\n'
-            printf -- '- Commit: %s\n- Changes: %s\n- Desired capacity: 0\n' "$GITHUB_SHA" "$HAS_CHANGES"
+            printf '### Canada Central DR plan\n\n'
+            printf -- '- Commit: %s\n- Changes: %s\n- Desired capacity: %s\n' "$GITHUB_SHA" "$HAS_CHANGES" "$DR_DESIRED_CAPACITY"
             printf -- '- Plan location: %s\n- SHA-256: %s\n\n' "$plan_uri" "$plan_sha256"
-            printf 'Review the Check standby and generate saved plan step before approving apply.\n'
+            printf 'Review the saved plan before approving apply.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
   apply:
-    name: Apply Canada standby
+    name: Apply Canada DR
     needs: plan
-    if: github.ref == 'refs/heads/main' && inputs.apply && needs.plan.outputs.has_changes == 'true'
+    if: github.ref == 'refs/heads/main' && inputs.apply && (inputs.activate || needs.plan.outputs.has_changes == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 55
     environment: petclinic-dr-apply
@@ -177,17 +206,31 @@ jobs:
           DR_STATE_BUCKET: ${{ needs.plan.outputs.state_bucket }}
         run: terraform init -lockfile=readonly -backend-config="bucket=$DR_STATE_BUCKET"
 
-      - name: Verify and apply the approved standby plan
+      - name: Verify and apply the approved DR plan
         env:
           PLAN_URI: ${{ needs.plan.outputs.plan_uri }}
           PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+          HAS_CHANGES: ${{ needs.plan.outputs.has_changes }}
         run: |
           aws s3 cp "$PLAN_URI" tfplan --only-show-errors
           printf '%s  tfplan\n' "$PLAN_SHA256" | sha256sum --check -
-          bash verify-standby.sh
+          if [[ "$DR_ACTIVATE" == "true" ]]; then
+            if [[ "$HAS_CHANGES" == "false" ]]; then
+              echo "Activation is already applied. Checking target health."
+              exit 0
+            fi
+            bash verify-standby.sh --require-present
+          else
+            bash verify-standby.sh
+          fi
           terraform apply -lock-timeout=5m -no-color tfplan
 
+      - name: Wait for healthy Canada application targets
+        if: inputs.activate
+        run: bash verify-active.sh "$DR_DESIRED_CAPACITY"
+
       - name: Verify standby and record DNS handoff
+        if: ${{ !inputs.activate }}
         run: |
           bash verify-standby.sh --require-present
           aws elbv2 wait load-balancer-available --names petclinic-dr-alb
