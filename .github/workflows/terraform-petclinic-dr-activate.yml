@@ -5,8 +5,8 @@ on:
     inputs:
       desired_capacity:
         description: Number of Canada app instances to start
-        type: number
-        default: 1
+        type: string
+        default: "1"
         required: true
       ami_id:
         description: Optional tested Canada AMI ID

@@ -13,8 +13,8 @@ on:
         default: false
       desired_capacity:
         description: Number of Canada app instances for activation
-        type: number
-        default: 0
+        type: string
+        default: "0"
       ami_id:
         description: Optional tested Canada AMI ID to use for this run
         type: string
@@ -43,7 +43,7 @@ env:
   TF_INPUT: "false"
   AWS_PAGER: ""
   DR_ACTIVATE: ${{ format('{0}', inputs.activate) }}
-  DR_DESIRED_CAPACITY: ${{ format('{0}', inputs.desired_capacity) }}
+  DR_DESIRED_CAPACITY: ${{ inputs.desired_capacity }}
 
 jobs:
   plan:
@@ -219,7 +219,18 @@ jobs:
               echo "Activation is already applied. Checking target health."
               exit 0
             fi
-            bash verify-standby.sh --require-present
+            # An active stack may change capacity while keeping its current app configuration.
+            if ! terraform show -json tfplan | jq -e '
+              [.resource_changes[] | select(.mode == "managed" and .change.actions != ["no-op"])]
+              | length == 1 and (.[0]
+                | .address == "module.asg.aws_autoscaling_group.petclinic_app_asg"
+                and .change.actions == ["update"]
+                and .change.before.desired_capacity > 0
+                and .change.after.desired_capacity > 0
+                and (.change.before | del(.desired_capacity)) == (.change.after | del(.desired_capacity)))
+            ' >/dev/null; then
+              bash verify-standby.sh --require-present
+            fi
           else
             bash verify-standby.sh
           fi
