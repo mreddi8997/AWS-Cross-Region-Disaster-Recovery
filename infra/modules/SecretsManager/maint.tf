@@ -1,6 +1,5 @@
 variable "name" {
   type = string
-  default = rds-db
 }
 
 resource "aws_secretsmanager_secret" "this" {
