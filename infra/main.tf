@@ -86,5 +86,5 @@ module "SG" {
 module "petclinic_secret" {
   source = "./modules/SecretsManager"
 
-  name = "${local.vpc_name}/database/application"
+  name = "${local.vpc_name}/database/application-v2"
 }
